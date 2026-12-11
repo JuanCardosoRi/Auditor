@@ -1,28 +1,10 @@
-# =============================================
-# ARCHIVOS SECRETOS - NUNCA SUBIR A GITHUB
-# =============================================
-credentials.json
-token.json
-.env
-*.env
-
-# Carpeta de descargas temporales
-descargas/
-
-# Histórico local
-historico_auditoria.json
-
-# Python
+.venv/
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
+*.py[cod]
 *.egg-info/
 dist/
 build/
-
-# IDEs
+.streamlit/secrets.toml
 .vscode/
 .idea/
 *.suo
