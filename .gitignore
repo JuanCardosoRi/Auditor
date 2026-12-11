@@ -5,6 +5,7 @@ __pycache__/
 dist/
 build/
 .streamlit/secrets.toml
+data/
 .vscode/
 .idea/
 *.suo

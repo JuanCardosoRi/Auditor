@@ -2,7 +2,7 @@
 
 ## Objetivo
 
-Comparar uno o varios documentos con un archivo de referencia usando criterios escritos por el usuario en lenguaje natural. La aplicación procesa los archivos en memoria, actualiza una tabla con cada resultado y permite descargar un reporte PDF.
+Comparar uno o varios documentos con un archivo de referencia usando criterios escritos por el usuario en lenguaje natural. La aplicación procesa los archivos en memoria, actualiza una tabla con cada resultado y permite descargar un reporte PDF. Las cuentas locales controlan el acceso a prompts y al historial.
 
 ## Arquitectura local y privacidad
 
@@ -10,6 +10,9 @@ Comparar uno o varios documentos con un archivo de referencia usando criterios e
 - Las solicitudes del modelo se dirigen exclusivamente a Ollama en `http://127.0.0.1:11434`; no se usa un proveedor de IA remoto.
 - La telemetría de Streamlit está desactivada en `.streamlit/config.toml`.
 - Los documentos no se guardan automáticamente en archivos ni bases de datos. El reporte se genera en memoria y solo se conserva en la sesión hasta descargarlo.
+- Las cuentas, prompts, resultados de auditoría y configuración técnica se guardan en `data/auditoria_local.sqlite3`. El historial almacena criterios, estados y citas de evidencia, pero no los documentos originales ni su texto completo.
+- Las contraseñas se guardan como hashes PBKDF2-SHA256 con sales aleatorias; no se guardan contraseñas en texto claro.
+- La base SQLite está protegida por los permisos de archivos de Windows, pero no está cifrada. Protege la cuenta de Windows y el disco con controles del sistema operativo. No registres citas que contengan información sensible.
 - Las dependencias y el modelo local pueden requerir una descarga durante la instalación inicial. Ese proceso de instalación no forma parte del análisis de documentos.
 
 ## Formatos admitidos
@@ -53,14 +56,38 @@ Estados:
 
 El modelo debe citar evidencia textual y puede equivocarse. Revisa los fragmentos de respaldo antes de tomar decisiones empresariales.
 
+## Cuentas, idioma y permisos
+
+1. En el primer inicio, crea la primera cuenta. Esta cuenta recibe el rol **Jefe / administrador**.
+2. Los registros posteriores solo pueden crear cuentas de **Usuario normal**. El jefe asigna los roles **Jefe / administrador**, **Usuario normal** y **Técnico**, o desactiva cuentas.
+3. Las contraseñas requieren un mínimo de 12 caracteres. Cada usuario puede cambiar la suya desde **Mi cuenta**.
+4. El selector de idioma en la barra lateral alterna la interfaz entre español e inglés.
+
+| Acción | Jefe / administrador | Usuario normal | Técnico |
+| --- | --- | --- | --- |
+| Comparar documentos | Sí | Sí | No |
+| Ver y administrar prompts propios | Sí | Sí | No |
+| Publicar, editar y eliminar prompts compartidos | Sí | No | No |
+| Ver y eliminar historial propio | Sí | Sí | No |
+| Ver y eliminar el historial de todos | Sí | No | No |
+| Administrar roles y activar/desactivar usuarios | Sí | No | No |
+| Cambiar modelo Ollama, ruta OCR e idioma OCR | No | No | Sí |
+| Ver diagnósticos de Ollama y Tesseract | Sí | No | Sí |
+
+La aplicación vuelve a comprobar el rol con SQLite en las operaciones protegidas; cambiar la navegación no concede permisos. Debe quedar siempre al menos un jefe activo. El técnico no puede abrir la página de comparación, prompts ni resultados.
+
+Para restablecer la aplicación a cero, cierra el proceso y elimina intencionalmente `data/auditoria_local.sqlite3`. Esa acción elimina las cuentas, los prompts, los ajustes y todo el historial local; respalda el archivo si esos datos deben conservarse.
+
 ## Estructura del proyecto
 
-- `app_streamlit.py`: interfaz local, selección de documentos y resultados en vivo.
+- `app_streamlit.py`: inicio de sesión, navegación por rol, interfaz local, selección de documentos y resultados en vivo.
+- `almacen_local.py`: cuentas, roles y datos SQLite con autorización en cada operación.
 - `documentos.py`: extracción de texto local y OCR.
 - `ollama_local.py`: conexión restringida al servicio Ollama de loopback y validación de resultados.
 - `reportes.py`: generación del PDF descargable en memoria.
 - `iniciar_local.bat`: preparación y arranque local para Windows.
 - `requirements.txt`: dependencias Python.
+- `data/auditoria_local.sqlite3`: datos locales ignorados por Git.
 - `changes/`: entradas numeradas de cambios.
 - `errors/`: entradas numeradas de incidencias y diagnóstico.
 - `handbook/`: manual y procedimientos.

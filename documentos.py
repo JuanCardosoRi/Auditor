@@ -25,7 +25,7 @@ class ErrorDocumento(ValueError):
     pass
 
 
-def extraer_texto(nombre, contenido):
+def extraer_texto(nombre, contenido, idioma_ocr="spa+eng", ruta_tesseract=""):
     extension = Path(nombre).suffix.lower().lstrip(".")
     if extension not in EXTENSIONES_ADMITIDAS:
         raise ErrorDocumento(f"Formato no admitido: {extension or 'sin extensión'}.")
@@ -45,8 +45,9 @@ def extraer_texto(nombre, contenido):
         "jpg": _extraer_imagen,
         "jpeg": _extraer_imagen,
     }
+    pytesseract.pytesseract.tesseract_cmd = ruta_tesseract or RUTA_TESSERACT or "tesseract"
     try:
-        texto = extractores[extension](contenido).strip()
+        texto = extractores[extension](contenido, idioma_ocr).strip()
     except ErrorDocumento:
         raise
     except (
@@ -67,7 +68,7 @@ def extraer_texto(nombre, contenido):
     return texto
 
 
-def _extraer_pdf(contenido):
+def _extraer_pdf(contenido, idioma_ocr):
     partes = []
     with pymupdf.open(stream=contenido, filetype="pdf") as documento:
         if documento.page_count > MAXIMO_PAGINAS_PDF:
@@ -79,13 +80,13 @@ def _extraer_pdf(contenido):
             if not texto:
                 pixmap = pagina.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
                 imagen = Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
-                texto = pytesseract.image_to_string(imagen, lang="spa+eng").strip()
+                texto = pytesseract.image_to_string(imagen, lang=idioma_ocr).strip()
             if texto:
                 partes.append(f"Página {numero}:\n{texto}")
     return "\n\n".join(partes)
 
 
-def _extraer_docx(contenido):
+def _extraer_docx(contenido, idioma_ocr):
     documento = Document(io.BytesIO(contenido))
     partes = [parrafo.text.strip() for parrafo in documento.paragraphs if parrafo.text.strip()]
     for tabla in documento.tables:
@@ -96,7 +97,7 @@ def _extraer_docx(contenido):
     return "\n".join(partes)
 
 
-def _extraer_xlsx(contenido):
+def _extraer_xlsx(contenido, idioma_ocr):
     libro = load_workbook(io.BytesIO(contenido), read_only=True, data_only=False)
     partes = []
     try:
@@ -111,7 +112,7 @@ def _extraer_xlsx(contenido):
     return "\n".join(partes)
 
 
-def _extraer_csv(contenido):
+def _extraer_csv(contenido, idioma_ocr):
     texto = contenido.decode("utf-8-sig")
     muestra = texto[:4096]
     try:
@@ -122,10 +123,10 @@ def _extraer_csv(contenido):
     return "\n".join(" | ".join(celda.strip() for celda in fila) for fila in filas)
 
 
-def _extraer_texto_plano(contenido):
+def _extraer_texto_plano(contenido, idioma_ocr):
     return contenido.decode("utf-8-sig")
 
 
-def _extraer_imagen(contenido):
+def _extraer_imagen(contenido, idioma_ocr):
     with Image.open(io.BytesIO(contenido)) as imagen:
-        return pytesseract.image_to_string(imagen.convert("RGB"), lang="spa+eng")
+        return pytesseract.image_to_string(imagen.convert("RGB"), lang=idioma_ocr)
