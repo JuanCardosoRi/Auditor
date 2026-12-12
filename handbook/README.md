@@ -10,7 +10,7 @@ Comparar uno o varios documentos con un archivo de referencia usando criterios e
 - Las solicitudes del modelo se dirigen exclusivamente a Ollama en `http://127.0.0.1:11434`; no se usa un proveedor de IA remoto.
 - La telemetría de Streamlit está desactivada en `.streamlit/config.toml`.
 - Los documentos no se guardan automáticamente en archivos ni bases de datos. El reporte se genera en memoria y solo se conserva en la sesión hasta descargarlo.
-- Las cuentas, prompts, resultados de auditoría y configuración técnica se guardan en `data/auditoria_local.sqlite3`. El historial almacena criterios, estados y citas de evidencia, pero no los documentos originales ni su texto completo.
+- Las cuentas, prompts, resultados de auditoría y configuración técnica se guardan en la carpeta local de datos del usuario. El historial almacena criterios, estados y citas de evidencia, pero no los documentos originales ni su texto completo.
 - Las contraseñas se guardan como hashes PBKDF2-SHA256 con sales aleatorias; no se guardan contraseñas en texto claro.
 - La base SQLite está protegida por los permisos de archivos de Windows, pero no está cifrada. Protege la cuenta de Windows y el disco con controles del sistema operativo. No registres citas que contengan información sensible.
 - Las dependencias y el modelo local pueden requerir una descarga durante la instalación inicial. Ese proceso de instalación no forma parte del análisis de documentos.
@@ -39,13 +39,12 @@ La primera instalación de Python o descarga del modelo puede requerir Internet.
 
 ## Uso
 
-1. Añade dos o más documentos.
-2. Elige el documento de referencia.
-3. Selecciona los documentos que quieres comparar con la referencia.
-4. Escribe uno o varios criterios de búsqueda/comparación, uno por línea.
-5. Selecciona un modelo Ollama instalado y pulsa **Iniciar auditoría**.
-6. Observa cómo la tabla se actualiza al terminar cada comparación. La tabla incluye estado, documento, criterio, detalle y evidencia de ambos archivos.
-7. Descarga el reporte PDF al completar el análisis.
+1. Carga un documento en el recuadro A y otro en el recuadro B.
+2. Marca A o B como documento original/de referencia. Selecciona **Sin marcar** para retirar la elección.
+3. Escribe uno o varios criterios de búsqueda/comparación, uno por línea, o elige un prompt guardado.
+4. Selecciona un modelo Ollama instalado y pulsa **Iniciar auditoría**.
+5. Observa cómo la tabla se actualiza al terminar cada criterio. Incluye estado, documento, criterio, detalle y evidencia de ambos archivos.
+6. Descarga el reporte PDF al completar el análisis.
 
 Estados:
 
@@ -59,9 +58,11 @@ El modelo debe citar evidencia textual y puede equivocarse. Revisa los fragmento
 ## Cuentas, idioma y permisos
 
 1. En el primer inicio, crea la primera cuenta. Esta cuenta recibe el rol **Jefe / administrador**.
-2. Los registros posteriores solo pueden crear cuentas de **Usuario normal**. El jefe asigna los roles **Jefe / administrador**, **Usuario normal** y **Técnico**, o desactiva cuentas.
-3. Las contraseñas requieren un mínimo de 12 caracteres. Cada usuario puede cambiar la suya desde **Mi cuenta**.
-4. El selector de idioma en la barra lateral alterna la interfaz entre español e inglés.
+2. En registros posteriores, el rol normal es **Usuario normal**. Desde **Solicitar otro rol** se puede pedir jefe o técnico; la solicitud no otorga permisos hasta que un jefe la apruebe.
+3. El jefe aprueba o rechaza solicitudes, asigna roles y desactiva cuentas.
+4. Las contraseñas requieren un mínimo de 12 caracteres. Cada usuario puede cambiar la suya desde **Mi cuenta**.
+5. Marca **Recordarme durante 30 días** en el ingreso o registro para restaurar la sesión tras actualizar o volver a abrir la pestaña. La cookie guarda un token aleatorio; la base SQLite guarda solo su hash. Cerrar sesión revoca el token.
+6. El selector de idioma en la barra lateral alterna la interfaz entre español e inglés.
 
 | Acción | Jefe / administrador | Usuario normal | Técnico |
 | --- | --- | --- | --- |
@@ -76,7 +77,9 @@ El modelo debe citar evidencia textual y puede equivocarse. Revisa los fragmento
 
 La aplicación vuelve a comprobar el rol con SQLite en las operaciones protegidas; cambiar la navegación no concede permisos. Debe quedar siempre al menos un jefe activo. El técnico no puede abrir la página de comparación, prompts ni resultados.
 
-Para restablecer la aplicación a cero, cierra el proceso y elimina intencionalmente `data/auditoria_local.sqlite3`. Esa acción elimina las cuentas, los prompts, los ajustes y todo el historial local; respalda el archivo si esos datos deben conservarse.
+El servicio se enlaza a `127.0.0.1`; la cookie de sesión no es `HttpOnly`, ya que Streamlit la administra en el navegador. No expongas el servidor local a la red ni ejecutes contenido de documentos como código.
+
+Para restablecer la aplicación a cero, cierra el proceso y elimina intencionalmente la base SQLite de la carpeta de datos del usuario. Esa acción elimina las cuentas, los prompts, los ajustes y todo el historial local; respalda el archivo si esos datos deben conservarse.
 
 ## Estructura del proyecto
 
@@ -85,9 +88,10 @@ Para restablecer la aplicación a cero, cierra el proceso y elimina intencionalm
 - `documentos.py`: extracción de texto local y OCR.
 - `ollama_local.py`: conexión restringida al servicio Ollama de loopback y validación de resultados.
 - `reportes.py`: generación del PDF descargable en memoria.
-- `iniciar_local.bat`: preparación y arranque local para Windows.
+- `iniciar_local.py` y `iniciar_local.bat`: preparación de ruta de datos y arranque local.
+- `pyproject.toml`: metadatos de instalación, dependencias y comando `auditor-documental-local`.
 - `requirements.txt`: dependencias Python.
-- `data/auditoria_local.sqlite3`: datos locales ignorados por Git.
+- Base SQLite: datos locales en la carpeta de usuario; las bases de versiones anteriores se migran al primer arranque.
 - `changes/`: entradas numeradas de cambios.
 - `errors/`: entradas numeradas de incidencias y diagnóstico.
 - `handbook/`: manual y procedimientos.

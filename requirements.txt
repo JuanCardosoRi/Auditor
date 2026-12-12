@@ -1,9 +1,1 @@
-streamlit
-pandas
-pymupdf
-python-docx
-openpyxl
-Pillow
-pytesseract
-requests
-reportlab
+-e .

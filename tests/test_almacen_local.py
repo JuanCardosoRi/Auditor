@@ -1,3 +1,4 @@
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,69 @@ class PruebasAlmacenLocal(unittest.TestCase):
         self.assertEqual(self.usuario["rol"], "usuario")
         with self.assertRaises(almacen.ErrorAcceso):
             almacen.registrar_usuario("corto", "clave corta")
+
+    def test_solicitud_de_rol_requiere_aprobacion_del_jefe(self):
+        solicitado = almacen.registrar_usuario(
+            "solicita_tecnico",
+            "Clave local segura 321",
+            "tecnico",
+        )
+        self.assertEqual(solicitado["rol"], "usuario")
+        self.assertEqual(solicitado["solicitud_rol_estado"], "pendiente")
+        with self.assertRaisesRegex(almacen.ErrorAcceso, "Solo el jefe"):
+            almacen.resolver_solicitud_rol(
+                self.usuario["id"],
+                solicitado["id"],
+                True,
+            )
+
+        aprobado = almacen.resolver_solicitud_rol(
+            self.jefe["id"],
+            solicitado["id"],
+            True,
+        )
+        self.assertEqual(aprobado["rol"], "tecnico")
+        self.assertEqual(aprobado["solicitud_rol_estado"], "aprobada")
+
+    def test_sesion_persistente_se_autentica_revoca_y_se_invalida_al_cambiar_clave(self):
+        token = secrets.token_urlsafe(32)
+        almacen.crear_sesion_persistente(self.usuario["id"], token)
+        self.assertEqual(
+            almacen.autenticar_sesion_persistente(token)["id"],
+            self.usuario["id"],
+        )
+        self.assertIsNone(almacen.autenticar_sesion_persistente(token + "alterado"))
+
+        almacen.revocar_sesion_persistente(token)
+        self.assertIsNone(almacen.autenticar_sesion_persistente(token))
+
+        token = secrets.token_urlsafe(32)
+        almacen.crear_sesion_persistente(self.usuario["id"], token)
+        almacen.cambiar_contrasena(
+            self.usuario["id"],
+            "Clave local segura 456",
+            "Otra clave segura 123",
+        )
+        self.assertIsNone(almacen.autenticar_sesion_persistente(token))
+
+    def test_sesion_persistente_expirada_no_autentica(self):
+        token = secrets.token_urlsafe(32)
+        almacen.crear_sesion_persistente(self.usuario["id"], token)
+        with almacen._conexion() as conexion:
+            conexion.execute(
+                "UPDATE sesiones SET expira_en = ?",
+                ("2000-01-01T00:00:00+00:00",),
+            )
+        self.assertIsNone(almacen.autenticar_sesion_persistente(token))
+
+    def test_validacion_de_texto_rechaza_contenido_de_script(self):
+        for texto in (
+            "<script>alert(1)</script>",
+            '<img src=x onerror="alert(1)">',
+            "javascript:alert(1)",
+        ):
+            with self.subTest(texto=texto), self.assertRaises(almacen.ErrorAcceso):
+                almacen.validar_texto_plano(texto, "Criterio", 2000)
 
     def test_autenticacion_devuelve_cuenta_sin_hash_ni_sal(self):
         autenticado = almacen.autenticar_usuario("JEFE_UNO", "Clave local segura 123")

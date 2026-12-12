@@ -6,7 +6,7 @@ import re
 import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -17,6 +17,11 @@ ROLES_VALIDOS = {"jefe", "usuario", "tecnico"}
 ITERACIONES_HASH = 310_000
 SALT_FICTICIO = bytes.fromhex("847c5f3278dca3223c6649a18f13bc24")
 HASH_FICTICIO = hashlib.pbkdf2_hmac("sha256", b"clave-ficticia", SALT_FICTICIO, ITERACIONES_HASH)
+PATRON_SCRIPT = re.compile(
+    r"<\s*(?:script|iframe|object|embed|svg)\b|javascript\s*:|"
+    r"\bon[a-z]{2,}\s*=|<\?php|^\s*#!",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 class ErrorAcceso(ValueError):
@@ -54,6 +59,9 @@ def inicializar_base_datos():
                 sal BLOB NOT NULL,
                 hash_clave BLOB NOT NULL,
                 rol TEXT NOT NULL CHECK (rol IN ('jefe', 'usuario', 'tecnico')),
+                rol_solicitado TEXT CHECK (rol_solicitado IS NULL OR rol_solicitado IN ('jefe', 'usuario', 'tecnico')),
+                solicitud_rol_estado TEXT NOT NULL DEFAULT 'ninguna'
+                    CHECK (solicitud_rol_estado IN ('ninguna', 'pendiente', 'aprobada', 'rechazada')),
                 activo INTEGER NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
                 creado_en TEXT NOT NULL
             );
@@ -79,12 +87,30 @@ def inicializar_base_datos():
                 actualizado_por INTEGER REFERENCES usuarios(id),
                 actualizado_en TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sesiones (
+                id INTEGER PRIMARY KEY,
+                usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                expira_en TEXT NOT NULL,
+                creado_en TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS indice_auditorias_usuario_fecha
                 ON auditorias(usuario_id, creado_en DESC);
             CREATE INDEX IF NOT EXISTS indice_prompts_propietario
                 ON prompts(propietario_id, compartido);
+            CREATE INDEX IF NOT EXISTS indice_sesiones_usuario
+                ON sesiones(usuario_id, expira_en);
             """
         )
+        columnas_usuario = {
+            fila["name"] for fila in conexion.execute("PRAGMA table_info(usuarios)")
+        }
+        if "rol_solicitado" not in columnas_usuario:
+            conexion.execute("ALTER TABLE usuarios ADD COLUMN rol_solicitado TEXT")
+        if "solicitud_rol_estado" not in columnas_usuario:
+            conexion.execute(
+                "ALTER TABLE usuarios ADD COLUMN solicitud_rol_estado TEXT NOT NULL DEFAULT 'ninguna'"
+            )
 
 
 def _validar_nombre_usuario(nombre_usuario):
@@ -95,8 +121,8 @@ def _validar_nombre_usuario(nombre_usuario):
 
 
 def _crear_campo_clave(clave):
-    if not isinstance(clave, str) or len(clave) < 12:
-        raise ErrorAcceso("La contraseña debe tener al menos 12 caracteres.")
+    if not isinstance(clave, str) or not 12 <= len(clave) <= 1024:
+        raise ErrorAcceso("La contraseña debe tener entre 12 y 1024 caracteres.")
     sal = secrets.token_bytes(16)
     hash_clave = hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), sal, ITERACIONES_HASH)
     return sal, hash_clave
@@ -108,21 +134,41 @@ def contar_usuarios():
         return conexion.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0]
 
 
-def registrar_usuario(nombre_usuario, clave):
+def validar_texto_plano(texto, campo, maximo):
+    if not isinstance(texto, str):
+        raise ErrorAcceso(f"{campo} debe ser texto.")
+    texto = texto.strip()
+    if not texto:
+        raise ErrorAcceso(f"Completa el campo {campo.lower()}.")
+    if len(texto) > maximo:
+        raise ErrorAcceso(f"{campo} no puede superar {maximo} caracteres.")
+    if any(ord(caracter) < 32 and caracter not in "\n\r\t" for caracter in texto):
+        raise ErrorAcceso(f"{campo} contiene caracteres de control no permitidos.")
+    if PATRON_SCRIPT.search(texto):
+        raise ErrorAcceso(f"{campo} no puede contener etiquetas HTML ni scripts.")
+    return texto
+
+
+def registrar_usuario(nombre_usuario, clave, rol_solicitado="usuario"):
     nombre = _validar_nombre_usuario(nombre_usuario)
     sal, hash_clave = _crear_campo_clave(clave)
+    if rol_solicitado not in ROLES_VALIDOS:
+        raise ErrorAcceso("Selecciona un rol válido.")
     usuario_id = None
     with _conexion() as conexion:
         conexion.execute("BEGIN IMMEDIATE")
         existentes = conexion.execute("SELECT COUNT(*) FROM usuarios").fetchone()[0]
         rol = "jefe" if existentes == 0 else "usuario"
+        rol_pedido = None if rol == "jefe" or rol_solicitado == "usuario" else rol_solicitado
+        estado_solicitud = "pendiente" if rol_pedido else "ninguna"
         try:
             cursor = conexion.execute(
                 """
-                INSERT INTO usuarios (nombre_usuario, sal, hash_clave, rol, creado_en)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO usuarios
+                    (nombre_usuario, sal, hash_clave, rol, rol_solicitado, solicitud_rol_estado, creado_en)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (nombre, sal, hash_clave, rol, _ahora()),
+                (nombre, sal, hash_clave, rol, rol_pedido, estado_solicitud, _ahora()),
             )
         except sqlite3.IntegrityError as error:
             raise ErrorAcceso("Ese nombre de usuario ya está registrado.") from error
@@ -131,6 +177,10 @@ def registrar_usuario(nombre_usuario, clave):
 
 
 def autenticar_usuario(nombre_usuario, clave):
+    if not isinstance(nombre_usuario, str) or not isinstance(clave, str):
+        raise ErrorAcceso("Completa el usuario y la contraseña.")
+    if not nombre_usuario.strip() or not clave or len(clave) > 1024:
+        raise ErrorAcceso("Completa el usuario y la contraseña.")
     nombre = nombre_usuario.strip().lower()
     with _conexion() as conexion:
         fila = conexion.execute(
@@ -152,6 +202,8 @@ def autenticar_usuario(nombre_usuario, clave):
         "id": fila["id"],
         "nombre_usuario": fila["nombre_usuario"],
         "rol": fila["rol"],
+        "rol_solicitado": fila["rol_solicitado"],
+        "solicitud_rol_estado": fila["solicitud_rol_estado"],
         "activo": fila["activo"],
         "creado_en": fila["creado_en"],
     }
@@ -160,7 +212,10 @@ def autenticar_usuario(nombre_usuario, clave):
 def obtener_usuario(usuario_id):
     with _conexion() as conexion:
         fila = conexion.execute(
-            "SELECT id, nombre_usuario, rol, activo, creado_en FROM usuarios WHERE id = ?",
+            """
+            SELECT id, nombre_usuario, rol, rol_solicitado, solicitud_rol_estado, activo, creado_en
+            FROM usuarios WHERE id = ?
+            """,
             (usuario_id,),
         ).fetchone()
     return dict(fila) if fila else None
@@ -168,7 +223,10 @@ def obtener_usuario(usuario_id):
 
 def _obtener_actor_activo(conexion, usuario_id):
     fila = conexion.execute(
-        "SELECT id, nombre_usuario, rol, activo, creado_en FROM usuarios WHERE id = ?",
+        """
+        SELECT id, nombre_usuario, rol, rol_solicitado, solicitud_rol_estado, activo, creado_en
+        FROM usuarios WHERE id = ?
+        """,
         (usuario_id,),
     ).fetchone()
     actor = dict(fila) if fila else None
@@ -199,6 +257,7 @@ def cambiar_contrasena(usuario_id, clave_actual, clave_nueva):
             "UPDATE usuarios SET sal = ?, hash_clave = ? WHERE id = ?",
             (sal_nueva, hash_nuevo, usuario_id),
         )
+        conexion.execute("DELETE FROM sesiones WHERE usuario_id = ?", (usuario_id,))
 
 
 def listar_usuarios(actor_id):
@@ -210,7 +269,10 @@ def listar_usuarios(actor_id):
         return [
             dict(fila)
             for fila in conexion.execute(
-                "SELECT id, nombre_usuario, rol, activo, creado_en FROM usuarios ORDER BY nombre_usuario"
+                """
+                SELECT id, nombre_usuario, rol, rol_solicitado, solicitud_rol_estado, activo, creado_en
+                FROM usuarios ORDER BY nombre_usuario
+                """
             )
         ]
 
@@ -242,10 +304,100 @@ def actualizar_usuario(actor_id, usuario_objetivo_id, rol, activo):
             if otros_jefes == 0:
                 raise ErrorAcceso("Debe quedar al menos un jefe activo.")
         conexion.execute(
-            "UPDATE usuarios SET rol = ?, activo = ? WHERE id = ?",
-            (rol, int(activo), usuario_objetivo_id),
+            """
+            UPDATE usuarios
+            SET rol = ?, activo = ?,
+                solicitud_rol_estado = CASE
+                    WHEN rol_solicitado = ? THEN 'aprobada'
+                    WHEN solicitud_rol_estado = 'pendiente' THEN 'rechazada'
+                    ELSE solicitud_rol_estado
+                END
+            WHERE id = ?
+            """,
+            (rol, int(activo), rol, usuario_objetivo_id),
         )
     return obtener_usuario(usuario_objetivo_id)
+
+
+def resolver_solicitud_rol(actor_id, usuario_objetivo_id, aprobar):
+    with _conexion() as conexion:
+        conexion.execute("BEGIN IMMEDIATE")
+        actor = _obtener_actor_activo(conexion, actor_id)
+        if actor["rol"] != "jefe":
+            raise ErrorAcceso("Solo el jefe puede aprobar solicitudes de rol.")
+        objetivo = conexion.execute(
+            """
+            SELECT id, rol, rol_solicitado, solicitud_rol_estado, activo
+            FROM usuarios WHERE id = ?
+            """,
+            (usuario_objetivo_id,),
+        ).fetchone()
+        if not objetivo or objetivo["solicitud_rol_estado"] != "pendiente":
+            raise ErrorAcceso("La solicitud ya fue atendida o no existe.")
+        rol_final = objetivo["rol_solicitado"] if aprobar else objetivo["rol"]
+        if aprobar and not objetivo["activo"]:
+            raise ErrorAcceso("Activa la cuenta antes de aprobar su solicitud.")
+        conexion.execute(
+            """
+            UPDATE usuarios
+            SET rol = ?, solicitud_rol_estado = ?
+            WHERE id = ?
+            """,
+            (rol_final, "aprobada" if aprobar else "rechazada", usuario_objetivo_id),
+        )
+    return obtener_usuario(usuario_objetivo_id)
+
+
+def _hash_token(token):
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{40,256}", token):
+        return None
+    return hashlib.sha256(token.encode("ascii", errors="ignore")).hexdigest()
+
+
+def crear_sesion_persistente(usuario_id, token, dias=30):
+    token_hash = _hash_token(token)
+    if not token_hash or not 1 <= dias <= 30:
+        raise ErrorAcceso("No se pudo crear una sesión persistente válida.")
+    creado = datetime.now(timezone.utc)
+    expiracion = (creado + timedelta(days=dias)).isoformat(timespec="seconds")
+    with _conexion() as conexion:
+        conexion.execute("BEGIN IMMEDIATE")
+        actor = _obtener_actor_activo(conexion, usuario_id)
+        conexion.execute("DELETE FROM sesiones WHERE expira_en <= ?", (_ahora(),))
+        conexion.execute(
+            "INSERT INTO sesiones (usuario_id, token_hash, expira_en, creado_en) VALUES (?, ?, ?, ?)",
+            (actor["id"], token_hash, expiracion, creado.isoformat(timespec="seconds")),
+        )
+
+
+def autenticar_sesion_persistente(token):
+    token_hash = _hash_token(token)
+    if not token_hash:
+        return None
+    ahora = _ahora()
+    with _conexion() as conexion:
+        fila = conexion.execute(
+            """
+            SELECT u.id, u.nombre_usuario, u.rol, u.rol_solicitado,
+                   u.solicitud_rol_estado, u.activo, u.creado_en, s.expira_en
+            FROM sesiones s
+            JOIN usuarios u ON u.id = s.usuario_id
+            WHERE s.token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+        if not fila or not fila["activo"] or fila["expira_en"] <= ahora:
+            conexion.execute("DELETE FROM sesiones WHERE token_hash = ?", (token_hash,))
+            return None
+        return dict(fila)
+
+
+def revocar_sesion_persistente(token):
+    token_hash = _hash_token(token)
+    if not token_hash:
+        return
+    with _conexion() as conexion:
+        conexion.execute("DELETE FROM sesiones WHERE token_hash = ?", (token_hash,))
 
 
 def listar_prompts(usuario_id):
@@ -268,12 +420,8 @@ def listar_prompts(usuario_id):
 
 
 def guardar_prompt(usuario_id, nombre, contenido, prompt_id=None, compartir=False):
-    nombre = nombre.strip()
-    contenido = contenido.strip()
-    if not nombre or not contenido:
-        raise ErrorAcceso("Completa el nombre y el criterio del prompt.")
-    if len(nombre) > 80 or len(contenido) > 2000:
-        raise ErrorAcceso("El nombre admite 80 caracteres y el prompt 2000.")
+    nombre = validar_texto_plano(nombre, "Nombre del prompt", 80)
+    contenido = validar_texto_plano(contenido, "Prompt", 2000)
     with _conexion() as conexion:
         conexion.execute("BEGIN IMMEDIATE")
         actor = _obtener_actor_activo(conexion, usuario_id)

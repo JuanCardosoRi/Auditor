@@ -1,9 +1,11 @@
 import os
-from datetime import datetime
+import secrets
+from datetime import datetime, timedelta
 
 import pandas as pd
 import pytesseract
 import streamlit as st
+from streamlit_cookies_controller import CookieController
 
 import almacen_local as almacen
 from documentos import EXTENSIONES_ADMITIDAS, ErrorDocumento, extraer_texto
@@ -12,6 +14,7 @@ from reportes import generar_reporte_pdf
 
 
 ROLES_ORDENADOS = ("jefe", "usuario", "tecnico")
+COOKIE_SESION = "auditoria_sesion_local"
 
 st.set_page_config(
     page_title="Auditoría documental local",
@@ -46,6 +49,15 @@ st.markdown(
 )
 
 almacen.inicializar_base_datos()
+controlador_cookies = CookieController(key="auditoria_cookies")
+
+
+def preparar_controlador_cookies():
+    global controlador_cookies
+    if not isinstance(controlador_cookies.getAll(), dict):
+        st.session_state["auditoria_cookies"] = {}
+        controlador_cookies = CookieController(key="auditoria_cookies")
+    return controlador_cookies
 
 
 def traducir(espanol, ingles):
@@ -109,12 +121,29 @@ def nombre_rol(rol):
     return nombres[rol]
 
 
-def establecer_sesion(usuario):
+def establecer_sesion(usuario, recordar=False):
+    preparar_controlador_cookies()
     st.session_state["usuario_id"] = usuario["id"]
     st.session_state["usuario_nombre"] = usuario["nombre_usuario"]
     st.session_state["idioma_interfaz"] = st.session_state.get("idioma_interfaz", "Español")
     st.session_state.pop("resultados_auditoria", None)
     st.session_state.pop("reporte_auditoria_pdf", None)
+    token_anterior = controlador_cookies.get(COOKIE_SESION)
+    if token_anterior:
+        almacen.revocar_sesion_persistente(token_anterior)
+    if recordar:
+        token = secrets.token_urlsafe(32)
+        almacen.crear_sesion_persistente(usuario["id"], token)
+        controlador_cookies.set(
+            COOKIE_SESION,
+            token,
+            expires=datetime.now() + timedelta(days=30),
+            max_age=30 * 24 * 60 * 60,
+            same_site="strict",
+            secure=False,
+        )
+    if not recordar and token_anterior:
+        controlador_cookies.remove(COOKIE_SESION)
 
 
 def pantalla_acceso():
@@ -134,14 +163,21 @@ def pantalla_acceso():
                 type="password",
             )
             confirmacion = st.text_input(traducir("Confirmar contraseña", "Confirm password"), type="password")
+            recordar = st.checkbox(
+                traducir("Recordarme durante 30 días", "Remember me for 30 days"),
+                value=True,
+                key="recordar_primer_jefe",
+            )
             enviar = st.form_submit_button(traducir("Crear cuenta de jefe", "Create manager account"), type="primary")
         if enviar:
-            if clave != confirmacion:
+            if not nombre.strip() or not clave or not confirmacion:
+                st.error(traducir("Completa todos los campos.", "Complete all fields."))
+            elif clave != confirmacion:
                 st.error(traducir("Las contraseñas no coinciden.", "Passwords do not match."))
             else:
                 try:
                     usuario = almacen.registrar_usuario(nombre, clave)
-                    establecer_sesion(usuario)
+                    establecer_sesion(usuario, recordar)
                     st.rerun()
                 except almacen.ErrorAcceso as error:
                     st.error(str(error))
@@ -154,18 +190,25 @@ def pantalla_acceso():
         with st.form("inicio_sesion"):
             nombre = st.text_input(traducir("Nombre de usuario", "Username"))
             clave = st.text_input(traducir("Contraseña", "Password"), type="password")
+            recordar = st.checkbox(
+                traducir("Recordarme durante 30 días", "Remember me for 30 days"),
+                value=True,
+            )
             enviar = st.form_submit_button(traducir("Iniciar sesión", "Sign in"), type="primary")
         if enviar:
-            try:
-                establecer_sesion(almacen.autenticar_usuario(nombre, clave))
-                st.rerun()
-            except almacen.ErrorAcceso as error:
-                st.error(str(error))
+            if not nombre.strip() or not clave:
+                st.error(traducir("Completa usuario y contraseña.", "Enter a username and password."))
+            else:
+                try:
+                    establecer_sesion(almacen.autenticar_usuario(nombre, clave), recordar)
+                    st.rerun()
+                except almacen.ErrorAcceso as error:
+                    st.error(str(error))
     with pestañas[1]:
         st.caption(
             traducir(
-                "Los registros nuevos empiezan como usuario normal. El jefe puede asignar otros roles.",
-                "New accounts start as regular users. The manager may assign other roles.",
+                "La primera cuenta será jefe. Las cuentas nuevas empiezan como usuario normal; jefe o técnico requieren aprobación.",
+                "The first account is the manager. New accounts start as regular users; manager or technician requires approval.",
             )
         )
         with st.form("registrar_usuario"):
@@ -180,14 +223,31 @@ def pantalla_acceso():
                 type="password",
                 key="registro_confirmacion",
             )
+            with st.expander(traducir("Solicitar otro rol", "Request another role")):
+                rol_solicitado = st.selectbox(
+                    traducir("Rol solicitado", "Requested role"),
+                    ("usuario", "jefe", "tecnico"),
+                    format_func=nombre_rol,
+                    help=traducir(
+                        "Los roles jefe y técnico solo se activan después de la aprobación de un jefe.",
+                        "Manager and technician permissions require approval by a manager.",
+                    ),
+                )
+            recordar = st.checkbox(
+                traducir("Recordarme durante 30 días", "Remember me for 30 days"),
+                value=True,
+                key="recordar_registro",
+            )
             enviar = st.form_submit_button(traducir("Crear cuenta", "Create account"))
         if enviar:
-            if clave != confirmacion:
+            if not nombre.strip() or not clave or not confirmacion:
+                st.error(traducir("Completa todos los campos.", "Complete all fields."))
+            elif clave != confirmacion:
                 st.error(traducir("Las contraseñas no coinciden.", "Passwords do not match."))
             else:
                 try:
-                    usuario = almacen.registrar_usuario(nombre, clave)
-                    establecer_sesion(usuario)
+                    usuario = almacen.registrar_usuario(nombre, clave, rol_solicitado)
+                    establecer_sesion(usuario, recordar)
                     st.rerun()
                 except almacen.ErrorAcceso as error:
                     st.error(str(error))
@@ -215,39 +275,67 @@ def pagina_auditoria(usuario, ajustes):
         opciones_prompt,
         format_func=lambda prompt: traducir("Escribir criterios nuevos", "Write new criteria")
         if prompt is None
-        else         f"{prompt['nombre']}{' · ' + traducir('compartido', 'shared') if prompt['compartido'] else ''}",
+        else f"{prompt['nombre']}{' · ' + traducir('compartido', 'shared') if prompt['compartido'] else ''}",
         key="prompt_seleccionado_auditoria",
     )
     texto_inicial = prompt_elegido["contenido"] if prompt_elegido else ""
 
-    archivos = st.file_uploader(
-        traducir("Selecciona documentos para comparar", "Select documents to compare"),
-        type=list(EXTENSIONES_ADMITIDAS),
-        accept_multiple_files=True,
+    columna_a, columna_b = st.columns(2)
+    with columna_a:
+        archivo_a = st.file_uploader(
+            traducir("Archivo A", "File A"),
+            type=list(EXTENSIONES_ADMITIDAS),
+            accept_multiple_files=False,
+            key="archivo_comparacion_a",
+            help=traducir("Carga un archivo en este recuadro.", "Upload one file in this box."),
+        )
+    with columna_b:
+        archivo_b = st.file_uploader(
+            traducir("Archivo B", "File B"),
+            type=list(EXTENSIONES_ADMITIDAS),
+            accept_multiple_files=False,
+            key="archivo_comparacion_b",
+            help=traducir("Carga el otro archivo en este recuadro.", "Upload the other file in this box."),
+        )
+
+    archivos = [archivo_a, archivo_b]
+    archivos_iguales = bool(
+        archivo_a
+        and archivo_b
+        and archivo_a.size == archivo_b.size
+        and archivo_a.getbuffer() == archivo_b.getbuffer()
+    )
+    if archivos_iguales:
+        st.warning(
+            traducir(
+                "Carga dos archivos con contenido diferente.",
+                "Upload two files with different content.",
+            )
+        )
+    original = st.selectbox(
+        traducir("Marcar como original o bien elaborado", "Mark the original or correct document"),
+        [None, "A", "B"],
+        format_func=lambda opcion: {
+            None: traducir("Sin marcar", "Not selected"),
+            "A": traducir("Archivo A", "File A"),
+            "B": traducir("Archivo B", "File B"),
+        }[opcion],
         help=traducir(
-            "PDF, DOCX, XLSX, CSV, TXT, Markdown, PNG o JPG; máximo 50 MB por archivo.",
-            "PDF, DOCX, XLSX, CSV, TXT, Markdown, PNG or JPG; max 50 MB per file.",
+            "Puedes cambiar la selección o dejarla sin marcar para limpiar la elección.",
+            "Change the selection or choose Not selected to clear it.",
         ),
     )
-
-    if archivos and len(archivos) >= 2:
-        indices = list(range(len(archivos)))
-        indice_referencia = st.selectbox(
-            traducir("Documento de referencia", "Reference document"),
-            indices,
-            format_func=lambda indice: archivos[indice].name,
+    indice_referencia = {"A": 0, "B": 1}.get(original)
+    indice_evaluado = 1 - indice_referencia if indice_referencia is not None else None
+    if not archivo_a or not archivo_b:
+        st.info(traducir("Carga un archivo diferente en cada recuadro.", "Upload a separate file in each box."))
+    elif indice_referencia is None:
+        st.info(
+            traducir(
+                "Marca cuál archivo es el original para habilitar la comparación.",
+                "Mark which file is the reference to enable comparison.",
+            )
         )
-        indices_evaluados = st.multiselect(
-            traducir("Documentos que se compararán", "Documents to compare"),
-            [indice for indice in indices if indice != indice_referencia],
-            default=[indice for indice in indices if indice != indice_referencia],
-            format_func=lambda indice: archivos[indice].name,
-        )
-    else:
-        indice_referencia = None
-        indices_evaluados = []
-        if archivos:
-            st.info(traducir("Selecciona al menos dos documentos.", "Select at least two documents."))
 
     criterios_texto = st.text_area(
         traducir("Prompts o criterios: uno por línea", "Prompts or criteria: one per line"),
@@ -265,6 +353,15 @@ def pagina_auditoria(usuario, ajustes):
         )
         if criterio
     ]
+    error_criterios = None
+    try:
+        criterios = [
+            almacen.validar_texto_plano(criterio, "Criterio", 2000)
+            for criterio in criterios
+        ]
+    except almacen.ErrorAcceso as error:
+        error_criterios = str(error)
+        st.error(error_criterios)
     modelos, error_modelo = cargar_modelos_locales()
     if error_modelo:
         st.error(error_modelo)
@@ -288,9 +385,13 @@ def pagina_auditoria(usuario, ajustes):
         )
 
     puede_ejecutar = bool(
-        len(archivos or []) >= 2
-        and indices_evaluados
+        archivo_a
+        and archivo_b
+        and not archivos_iguales
+        and indice_referencia is not None
+        and indice_evaluado is not None
         and criterios
+        and not error_criterios
         and modelo
     )
     ejecucion_actual = st.button(
@@ -309,7 +410,8 @@ def pagina_auditoria(usuario, ajustes):
             traducir("Leyendo documentos localmente...", "Reading documents locally..."),
             expanded=True,
         ) as estado_lectura:
-            for indice, archivo in enumerate(archivos):
+            for indice in (indice_referencia, indice_evaluado):
+                archivo = archivos[indice]
                 try:
                     textos[indice] = extraer_texto(
                         archivo.name,
@@ -335,13 +437,13 @@ def pagina_auditoria(usuario, ajustes):
         else:
             resultados = []
             referencia = archivos[indice_referencia]
-            total = len(indices_evaluados) * len(criterios)
+            total = len(criterios)
             progreso = st.progress(0)
             mensaje_progreso = st.empty()
             tabla_viva = st.empty()
             procesados = 0
 
-            for indice in indices_evaluados:
+            for indice in (indice_evaluado,):
                 documento = archivos[indice]
                 if indice not in textos:
                     resultados.append(
@@ -591,6 +693,37 @@ def pagina_usuarios(usuario):
         )
     )
     usuarios = almacen.listar_usuarios(usuario["id"])
+    solicitudes = [
+        item for item in usuarios if item["solicitud_rol_estado"] == "pendiente"
+    ]
+    if solicitudes:
+        st.subheader(traducir("Solicitudes de rol", "Role requests"))
+        solicitud = st.selectbox(
+            traducir("Solicitud pendiente", "Pending request"),
+            solicitudes,
+            format_func=lambda item: (
+                f"{item['nombre_usuario']} → {nombre_rol(item['rol_solicitado'])}"
+            ),
+        )
+        aceptar_columna, rechazar_columna = st.columns(2)
+        if aceptar_columna.button(
+            traducir("Aprobar rol solicitado", "Approve requested role"),
+            type="primary",
+        ):
+            try:
+                almacen.resolver_solicitud_rol(usuario["id"], solicitud["id"], True)
+                st.success(traducir("Rol aprobado.", "Role approved."))
+                st.rerun()
+            except almacen.ErrorAcceso as error:
+                st.error(str(error))
+        if rechazar_columna.button(traducir("Rechazar solicitud", "Reject request")):
+            try:
+                almacen.resolver_solicitud_rol(usuario["id"], solicitud["id"], False)
+                st.success(traducir("Solicitud rechazada.", "Request rejected."))
+                st.rerun()
+            except almacen.ErrorAcceso as error:
+                st.error(str(error))
+
     st.dataframe(
         pd.DataFrame(
             [
@@ -598,6 +731,12 @@ def pagina_usuarios(usuario):
                     "ID": item["id"],
                     traducir("Usuario", "Username"): item["nombre_usuario"],
                     traducir("Rol", "Role"): nombre_rol(item["rol"]),
+                    traducir("Rol solicitado", "Requested role"): (
+                        nombre_rol(item["rol_solicitado"])
+                        if item["rol_solicitado"]
+                        else "—"
+                    ),
+                    traducir("Estado solicitud", "Request status"): item["solicitud_rol_estado"],
                     traducir("Activo", "Active"): bool(item["activo"]),
                     traducir("Creado", "Created"): item["creado_en"],
                 }
@@ -726,6 +865,15 @@ def pagina_perfil(usuario):
     st.write(f"{traducir('Usuario', 'Username')}: **{usuario['nombre_usuario']}**")
     st.write(f"{traducir('Rol', 'Role')}: **{nombre_rol(usuario['rol'])}**")
     st.write(f"{traducir('Cuenta creada', 'Account created')}: {usuario['creado_en']}")
+    if usuario["solicitud_rol_estado"] == "pendiente":
+        st.info(
+            traducir(
+                f"Tu solicitud para el rol {nombre_rol(usuario['rol_solicitado'])} está pendiente de aprobación.",
+                f"Your request for {nombre_rol(usuario['rol_solicitado'])} is awaiting approval.",
+            )
+        )
+    elif usuario["solicitud_rol_estado"] == "rechazada":
+        st.warning(traducir("Tu última solicitud de rol fue rechazada.", "Your last role request was rejected."))
     st.subheader(traducir("Cambiar contraseña", "Change password"))
     with st.form("cambiar_contrasena"):
         actual = st.text_input(traducir("Contraseña actual", "Current password"), type="password")
@@ -741,16 +889,33 @@ def pagina_perfil(usuario):
         else:
             try:
                 almacen.cambiar_contrasena(usuario["id"], actual, nueva)
+                if controlador_cookies.get(COOKIE_SESION):
+                    controlador_cookies.remove(COOKIE_SESION)
                 st.success(traducir("Contraseña actualizada.", "Password updated."))
             except almacen.ErrorAcceso as error:
                 st.error(str(error))
 
 
 def main():
+    preparar_controlador_cookies()
     usuario_id = st.session_state.get("usuario_id")
+    token_cookie = controlador_cookies.get(COOKIE_SESION)
+    if not usuario_id and token_cookie:
+        usuario_restaurado = almacen.autenticar_sesion_persistente(token_cookie)
+        if usuario_restaurado:
+            usuario_id = usuario_restaurado["id"]
+            st.session_state["usuario_id"] = usuario_id
+            st.session_state["usuario_nombre"] = usuario_restaurado["nombre_usuario"]
+        else:
+            almacen.revocar_sesion_persistente(token_cookie)
+            controlador_cookies.remove(COOKIE_SESION)
     usuario = almacen.obtener_usuario(usuario_id) if usuario_id else None
     if not usuario or not usuario["activo"]:
+        if token_cookie:
+            almacen.revocar_sesion_persistente(token_cookie)
+            controlador_cookies.remove(COOKIE_SESION)
         st.session_state.pop("usuario_id", None)
+        st.session_state.pop("usuario_nombre", None)
         pantalla_acceso()
         return
 
@@ -790,6 +955,9 @@ def main():
     st.sidebar.write(f"**{usuario['nombre_usuario']}**")
     st.sidebar.caption(nombre_rol(usuario["rol"]))
     if st.sidebar.button(traducir("Cerrar sesión", "Sign out"), width="stretch"):
+        if token_cookie:
+            almacen.revocar_sesion_persistente(token_cookie)
+            controlador_cookies.remove(COOKIE_SESION)
         st.session_state.pop("usuario_id", None)
         st.session_state.pop("usuario_nombre", None)
         st.session_state.pop("resultados_auditoria", None)
